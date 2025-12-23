@@ -63,7 +63,7 @@ import { ConnectivitySim } from "./components/ConnectivitySim";
 import EmergencyHospitalFinder from "./components/EmergencyHospitalFinder";
 import MedicineReminder from "./components/MedicineReminder";
 import MedicineOrdering from "./components/MedicineOrdering";
-import { processingService } from "./services/processingService";
+import { geminiService } from "./services/geminiService";
 import { reminderService } from "./services/reminderService";
 
 const STATE_LANGUAGE_MAP: Record<string, SupportedLanguage> = {
@@ -204,6 +204,24 @@ const App: React.FC = () => {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
+  // Fetch sync packets from the backend
+  const fetchSyncPackets = useCallback(async () => {
+    if (userRole !== "DOCTOR") return;
+    try {
+      const res = await fetch("http://localhost:4000/api/sync-packets");
+      const data = await res.json();
+      setSyncPool(data);
+    } catch (error) {
+      console.error("❌ Error fetching sync packets:", error);
+    }
+  }, [userRole]);
+
+  useEffect(() => {
+    if (userRole === "DOCTOR") {
+      fetchSyncPackets();
+    }
+  }, [userRole, fetchSyncPackets]);
+
   // Sync Persistence - Patient-specific storage
   useEffect(() => {
     if (patientProfile) {
@@ -267,14 +285,16 @@ const App: React.FC = () => {
         });
       }
 
-      // Load sync pool data
-      const syncKey = getPatientStorageKey(
-        patientProfile.patientId,
-        "syncPool"
-      );
-      const savedSync = localStorage.getItem(syncKey);
-      if (savedSync) {
-        setSyncPool(JSON.parse(savedSync));
+      // Load sync pool data for patient (doctor loads from backend)
+      if (userRole === "PATIENT") {
+        const syncKey = getPatientStorageKey(
+          patientProfile.patientId,
+          "syncPool"
+        );
+        const savedSync = localStorage.getItem(syncKey);
+        if (savedSync) {
+          setSyncPool(JSON.parse(savedSync));
+        }
       }
 
       // Initialize medicine reminders for this patient
@@ -282,7 +302,7 @@ const App: React.FC = () => {
 
       console.log("✅ Patient data loaded for:", patientProfile.name);
     }
-  }, [patientProfile]);
+  }, [patientProfile, userRole]);
 
   // Complete logout function with session reset
   const handleLogout = useCallback(() => {
@@ -414,7 +434,7 @@ const App: React.FC = () => {
 
   // Background Sync Logic
   const triggerSync = useCallback(async () => {
-    if (isSyncing || userRole !== "PATIENT") return;
+    if (isSyncing || userRole !== "PATIENT" || network === ConnectivityState.OFFLINE) return;
 
     const pendingRecords = vault.records.filter((r) => r.status === "PENDING");
     if (pendingRecords.length === 0) return;
@@ -434,7 +454,7 @@ const App: React.FC = () => {
 
       if (visualRecords.length > 0) {
         console.log("📷 Processing visual triage data");
-        const triage = await processingService.triageVisualData(
+        const triage = await geminiService.triageVisualData(
           visualRecords[0].media!.lowResData
         );
         visualSummary = `[Triage Analysis: ${triage.findings}]`;
@@ -461,31 +481,56 @@ const App: React.FC = () => {
       console.log("🩺 Symptoms to sync:", symptomsText);
 
       if (symptomsText) {
-        const delta = await processingService.generateDeltaSync(
+        const delta = await geminiService.generateDeltaSync(
           vault,
           symptomsText
         );
 
         console.log("✅ Delta sync response:", delta);
 
-        const newPacket: SyncPacket = {
-          packetId: `PKT-${Math.floor(Math.random() * 10000)}`,
-          patientId: patientProfile?.patientId || "UNKNOWN_PATIENT",
-          patientName: vault.name,
-          payloadSize: delta.packetSize || "8KB",
-          summary: delta.summary,
-          historyContext: `Resident of ${vault.location}, ${vault.state}`,
-          visualTriage: visualSummary,
-          suggestedSpecialty: delta.suggestedSpecialty,
-          timestamp: Date.now(),
+        // Ensure we have complete patient profile data
+        const patientData = {
+          name: patientProfile?.name || vault.name,
+          age: patientProfile?.age || vault.age,
+          location: patientProfile?.streetVillage || vault.location,
+          district: patientProfile?.district || "Unknown District",
+          state: patientProfile?.state || vault.state,
         };
 
-        console.log("📦 Creating new sync packet:", newPacket);
-        setSyncPool((prev) => {
-          const updated = [newPacket, ...prev];
-          console.log("🔄 Updated sync pool:", updated);
-          return updated;
+        // Send to backend for proper storage and doctor access
+        const backendResponse = await fetch("http://localhost:4000/api/delta-sync", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            vault: patientData,
+            newSymptoms: symptomsText,
+            patientId: patientProfile?.patientId,
+          }),
         });
+
+        if (backendResponse.ok) {
+          console.log("📦 Sync packet sent to backend successfully");
+          // Update local sync pool for immediate display if needed
+          const backendPacket = await backendResponse.json();
+          setSyncPool((prev) => [
+            {
+              packetId: backendPacket.id?.toString() || `PKT-${Date.now()}`,
+              patientId: patientProfile?.patientId || "UNKNOWN_PATIENT",
+              patientName: patientData.name,
+              payloadSize: backendPacket.packetSize || "8KB",
+              summary: backendPacket.summary || delta.summary,
+              historyContext: `Resident of ${patientData.location}, ${patientData.state}`,
+              visualTriage: visualSummary,
+              suggestedSpecialty: backendPacket.suggestedSpecialty || delta.suggestedSpecialty,
+              timestamp: Date.now(),
+            },
+            ...prev,
+          ]);
+        } else {
+          console.error("❌ Failed to send sync packet to backend");
+        }
       }
 
       setVault((prev) => ({
@@ -509,6 +554,7 @@ const App: React.FC = () => {
     vault.name,
     vault.location,
     vault.state,
+    patientProfile,
   ]);
 
   useEffect(() => {
@@ -516,7 +562,7 @@ const App: React.FC = () => {
       const timer = setTimeout(() => triggerSync(), 1500);
       return () => clearTimeout(timer);
     }
-  }, [network, vault.records, isSyncing, userRole]);
+  }, [network, vault.records, isSyncing, userRole, triggerSync]);
 
   // Recording Logic
   const startVoiceRecording = async () => {
@@ -539,7 +585,7 @@ const App: React.FC = () => {
           const base64 = (reader.result as string).split(",")[1];
           setIsTranscribing(true);
           try {
-            const transcribed = await processingService.speechToText(
+            const transcribed = await geminiService.speechToText(
               base64,
               patientProfile?.language || "English"
             );
@@ -633,7 +679,7 @@ const App: React.FC = () => {
       const clinicalContext = doctorNoteInput || "Standard clinical advice.";
       const medication = doctorMedInput || "General health consultation.";
 
-      const { text, icons } = await processingService.generatePatientResponse(
+      const { text, icons } = await geminiService.generatePatientResponse(
         clinicalContext,
         medication,
         vault.language
@@ -644,7 +690,10 @@ const App: React.FC = () => {
       // Generate thread ID for conversation
       const threadId = `THREAD-${activeCase.patientId}-${Date.now()}`;
 
-      // Create doctor message with proper information
+      // This part is tricky in a demo. We are adding the doctor's response
+      // to the *currently loaded* patient vault. This assumes the doctor
+      // is responding to a patient whose vault is somehow accessible.
+      // In a real multi-user system, this would be a targeted push to a specific patient's data store.
       const doctorMessage: MedicalRecord = {
         id: `DOC-${Date.now()}`,
         type: type as any,
@@ -661,15 +710,13 @@ const App: React.FC = () => {
           clinicId: doctorProfile?.clinicId || "UNKNOWN_CLINIC",
         },
         threadId: threadId,
-        // Link to the original symptom if we can find it
         parentRecordId: activeCase.patientId,
       };
 
-      // Store doctor message in the patient's vault
-      setVault((prev) => ({
-        ...prev,
-        records: [...prev.records, doctorMessage],
-      }));
+      // Since we don't have separate patient vaults easily accessible on the doctor's side,
+      // we'll just remove the case from the local queue. A real app would update a central DB.
+      console.log("Doctor response:", doctorMessage);
+
 
       if (doctorMedInput) {
         const newOrder: PharmacyOrder = {
@@ -705,7 +752,7 @@ const App: React.FC = () => {
     if (isPlaying) return;
     setIsPlaying(recordId);
     try {
-      const base64Audio = await processingService.textToSpeech(text);
+      const base64Audio = await geminiService.textToSpeech(text);
       if (base64Audio) {
         const audioCtx = new (window.AudioContext ||
           (window as any).webkitAudioContext)({ sampleRate: 24000 });
@@ -1958,17 +2005,26 @@ const App: React.FC = () => {
                   Specialty: {doctorProfile?.specialization}
                 </p>
               </div>
-              <div className="flex items-center gap-2 text-xs font-bold text-emerald-600 bg-emerald-50 px-4 py-2 rounded-full border border-emerald-100">
-                <Users size={14} />{" "}
-                <span>
-                  {
-                    syncPool.filter(
-                      (p) =>
-                        p.suggestedSpecialty === doctorProfile?.specialization
-                    ).length
-                  }{" "}
-                  Targeted Cases
-                </span>
+              <div className="flex items-center gap-4">
+                <button
+                  onClick={fetchSyncPackets}
+                  className="flex items-center gap-2 text-xs font-bold text-emerald-600 bg-emerald-50 px-4 py-2 rounded-full border border-emerald-100 hover:bg-emerald-100 transition-colors"
+                >
+                  <RefreshCw size={14} />
+                  <span>Refresh Queue</span>
+                </button>
+                <div className="flex items-center gap-2 text-xs font-bold text-emerald-600 bg-emerald-50 px-4 py-2 rounded-full border border-emerald-100">
+                  <Users size={14} />{" "}
+                  <span>
+                    {
+                      syncPool.filter(
+                        (p) =>
+                          p.suggestedSpecialty === doctorProfile?.specialization
+                      ).length
+                    }{" "}
+                    Targeted Cases
+                  </span>
+                </div>
               </div>
             </div>
 

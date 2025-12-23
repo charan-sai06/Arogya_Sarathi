@@ -7,16 +7,24 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: "10mb" }));
 
+// In-memory store for sync packets
+let syncPackets = [];
+
 app.post("/api/speech-to-text", async (req, res) => {
   const { audio, language } = req.body;
   const text = await speechToText(audio, language);
   res.json({ text });
 });
+
+app.get("/api/sync-packets", (req, res) => {
+  res.json(syncPackets);
+});
+
 app.post("/api/delta-sync", async (req, res) => {
   try {
-    const { vault, newSymptoms } = req.body;
+    const { vault, newSymptoms, patientId } = req.body;
 
-    console.log("📦 Delta sync POST received:", { vault, newSymptoms });
+    console.log("📦 Delta sync POST received:", { vault, newSymptoms, patientId });
 
     // Process symptoms and create meaningful medical summary
     let suggestedSpecialty = "General Medicine";
@@ -25,7 +33,9 @@ app.post("/api/delta-sync", async (req, res) => {
 
     // Basic AI routing logic based on symptoms
     const symptomLower = newSymptoms.toLowerCase();
-    if (
+    if (symptomLower.includes("fever")) {
+      suggestedSpecialty = "General Medicine";
+    } else if (
       symptomLower.includes("chest") ||
       symptomLower.includes("heart") ||
       symptomLower.includes("pain chest")
@@ -59,14 +69,33 @@ app.post("/api/delta-sync", async (req, res) => {
     }
 
     // Create summary based on patient context
-    summary = `Patient ${vault.name} (${vault.age}y, ${vault.location}, ${vault.state}) reports: ${symptoms}`;
+    const patientName = vault.name || "Unknown Patient";
+    const patientAge = vault.age || "Unknown";
+    const patientLocation = vault.location || "Unknown Location";
+    const patientState = vault.state || "Unknown State";
+    summary = `Patient ${patientName} (${patientAge}y, ${patientLocation}, ${patientState}) reports: ${newSymptoms}`;
 
-    res.json({
+    const packetId = `PKT-${Date.now()}`;
+    const syncPacket = {
+      id: packetId,
+      packetId: packetId,
+      patientId: patientId || "UNKNOWN_PATIENT",
+      patientName: patientName,
+      symptoms: newSymptoms,
       summary: summary,
+      historyContext: `Resident of ${patientLocation}, ${patientState}`,
       urgency: urgency,
-      packetSize: `${Math.ceil(symptoms.length / 100)}KB`,
+      payloadSize: `${Math.ceil(newSymptoms.length / 100)}KB`,
+      packetSize: `${Math.ceil(newSymptoms.length / 100)}KB`,
       suggestedSpecialty: suggestedSpecialty,
-    });
+      visualTriage: "",
+      timestamp: Date.now(),
+    };
+
+    syncPackets.push(syncPacket);
+
+    console.log("✅ Sync packet created:", syncPacket);
+    res.json(syncPacket);
   } catch (err) {
     console.error("❌ Delta sync error:", err);
     res.status(500).json({ error: "Delta sync failed" });
